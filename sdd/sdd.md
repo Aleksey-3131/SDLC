@@ -53,6 +53,7 @@
 | Name | Date | Reason For Changes | Version |
 |---|---|---|---|
 | Овсяник А. Н. | 2026-11-09 | Создание документа системного проектирования SDD для лаб. № 4 | 1.0 |
+| Овсяник А. Н. | 2026-12-01 | Добавлена статическая модель: диаграммы классов, компонентов и развёртывания (лаб. № 6) | 1.2 |
 
 ---
 
@@ -316,3 +317,65 @@ interface TicketRecord {
 | `src/domain/reservation.ts` | таймер брони по часам сервера | UC-06, 12 |
 | `src/api/mockApi.ts` | имитация REST API: события, брони (409, 410) | UC-06, 12 |
 | `src/ui/*` | React-компоненты: каталог, фильтры, корзина | UC-02…UC-07 |
+
+## Статическая модель (ЛР6)
+
+Добавлено в ЛР6. Построение диаграмм и смысл связей — `adr/adr-002.md` (раздел «Механизм построения статической модели»), исходники — `uml/src/*.puml`, сборка — `uml/build-static.sh`.
+
+| Представление | Содержание | Диаграмма | Требования |
+|---------------|------------|-----------|------------|
+| SV-CLS-DATA | Модель данных: `EventItem`, `TicketType`, `Filters`, `Cart`/`CartLine`, `CartError` | `uml/class-data.png` | REQ-FUNC-002, 003, 005, 010 |
+| SV-CLS-API | Контракт сервера `EventApi`, реализация `MockApi`, `Session`, `ReserveItem`, `ApiError` | `uml/class-api.png` | REQ-FUNC-005, FEAT-02 |
+| SV-CLS-LOGIC | Модули логики как классы «utility»: `CatalogLogic`, `CartLogic`, `PromoLogic`, `ReservationClock` | `uml/class-logic.png` | REQ-FUNC-002, 003, 005, 010, FEAT-02, FEAT-09 |
+| SV-CMP | Компоненты и интерфейсы: подсистемы UI, Domain, API layer; внешний Ticket Service API | `uml/component.png` | SDD 2.2.2, 2.2.5, 2.2.8 |
+| SV-DEP | Развёртывание: устройство посетителя, Docker `alpine-nginx`, сервер приложений, БД | `uml/deployment.png` | SDD 2.2.4, 2.2.14 |
+
+### Соответствие модулей кода классам диаграмм
+
+| Модуль | Класс на диаграмме | Диаграмма |
+|--------|--------------------|-----------|
+| `src/domain/types.ts` | `EventItem`, `TicketType`, `Category`, `Filters`, `CartLine`, `Reservation`, `CartError`, `CartErrorCode` | SV-CLS-DATA |
+| `src/domain/cart.ts` | `CartLogic` («utility»), `Cart`, `CartItemInput` | SV-CLS-LOGIC |
+| `src/domain/catalog.ts` | `CatalogLogic` («utility»), `Page<T>` | SV-CLS-LOGIC |
+| `src/domain/promo.ts` | `PromoLogic` («utility»), `PromoRule`, `PromoResult` | SV-CLS-LOGIC |
+| `src/domain/reservation.ts` | `ReservationClock` («utility») | SV-CLS-LOGIC |
+| `src/api/eventApi.ts` | `EventApi` («interface»), `ReserveItem` | SV-CLS-API |
+| `src/api/mockApi.ts` | `MockApi`, `Session`, `ApiError` | SV-CLS-API |
+
+Модули `cart.ts`, `catalog.ts`, `promo.ts`, `reservation.ts` содержат только функции и константы, поэтому на диаграмме они показаны классами со стереотипом «utility» и статическими операциями (подчёркнуты). Это упрощение для целей моделирования: в коде классов нет.
+
+### Соответствие раздела 2.2.3 и реализации
+
+До синхронизации раздела 2.2.3 актуальной считается реализация спринта 1 (диаграмма SV-CLS-DATA).
+
+| Описание в SDD | Реализация | Комментарий |
+|----------------|------------|-------------|
+| `EventItem`: `standardPrice`, `vipPrice`, `availableStandard`, `availableVip` | `EventItem.ticketTypes: TicketType[]` (`id`, `name`, `priceMinor`, `free`) | типы билетов заданы данными, а не фиксированными полями; цены в копейках |
+| `CartItem`: `ticketType`, `price` | `CartLine`: `ticketTypeId`, `ticketName`, `unitPriceMinor`, `maxAvailable` | ссылка на тип билета по идентификатору; хранится снимок названия и цены |
+| `CartState`: `items`, `reservationExpiresAt`, `totalAmount` | `Cart` (`readonly CartLine[]`) и `Reservation` (`id`, `expiresAt`, `serverTime`); сумма — `subtotalMinor(cart)` | состояние не собрано в один объект, итог вычисляется |
+| `TicketRecord` | не реализован | запланирован после спринта 1 |
+| 2.2.8: `POST /api/v1/cart/reserve` | `MockApi`: `PUT /reservations/{sessionId}`, `GET /reservations/{sessionId}`, `DELETE /reservations/{sessionId}` | пути в `mockApi.ts` и в SDD различаются; нужно согласовать |
+
+### Компоненты и интерфейсы (SV-CMP)
+
+| Интерфейс | Предоставляет | Операции | Требует |
+|-----------|---------------|----------|---------|
+| `ICatalog` | `catalog` | `applyFilters`, `validateFilters`, `paginate`, `minPriceMinor`, `freeSeats`, `uniqueCities` | `CatalogView`, `FilterPanel` |
+| `ICart` | `cart` | `addItem`, `setQuantity`, `removeItem`, `subtotalMinor`, `totalQuantity` | `CartView` |
+| `IPromo` | `promo` | `applyPromo` | `CartView` |
+| `IReservationTimer` | `reservation` | `clockOffsetMs`, `remainingMs`, `isExpired`, `formatCountdown` | `CartView` |
+| `EventApi` | `MockApi` (сейчас), `ApiClientLayer` («planned») | `listEvents`, `reserve`, `getReservation`, `release` | `App` |
+| `REST/JSON` | внешний `Ticket Service API` | HTTP-запросы к `/events`, `/reservations` | `ApiClientLayer` через порт `REST` подсистемы `EventPass Client` |
+
+Подсистема UI (`src/ui`) включает приложение, каталог, панель фильтров и корзину (см. ЛР5, табл. 3.3); имена `App`, `CatalogView`, `FilterPanel`, `CartView` на диаграмме условные и должны совпадать с именами файлов `src/ui/*.tsx`.
+
+### Развёртывание (SV-DEP)
+
+| Узел | Окружение | Артефакты и компоненты |
+|------|-----------|------------------------|
+| Устройство посетителя | веб-браузер | бандл `index.html`, `assets/index-[hash].js`, `assets/index-[hash].css` (manifest → `EventPass Client`); `MockApi` только при разработке |
+| Виртуальный хост | Docker `alpine-nginx` | `dist/` (сборка Vite), `nginx.conf` |
+| Сервер приложений | backend-платформа | компоненты `Ticket Service API`, `Auth Service` |
+| База данных | СУБД | данные билетов и броней |
+
+Каналы связи: браузер – хост (HTTPS, порт 443, загрузка бандла); браузер – сервер приложений (HTTPS, порт 443, REST/JSON); сервер приложений – БД (TCP/SQL).

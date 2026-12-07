@@ -1,87 +1,159 @@
-import { EVENTS } from '../data/events';
+import { EventItem, IssuedTicket, OrderRecord } from '../domain/types';
 import { RESERVATION_TTL_MS } from '../domain/reservation';
-import { EventItem, Reservation } from '../domain/types';
+import { applyPromo } from '../domain/promo';
+import { CheckoutRequest, EventApi, Reservation, ReserveItem } from './eventApi';
+
+export type { ReserveItem, Reservation, CheckoutRequest };
 
 export class ApiError extends Error {
-  constructor(public readonly status: number, public readonly code: string, message: string) {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
     super(message);
     this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
   }
-}
-
-export interface ReserveItem {
-  eventId: string;
-  ticketTypeId: string;
-  quantity: number;
 }
 
 interface Session {
   id: string;
-  expiresAtMs: number;
   items: ReserveItem[];
+  expiresAtMs: number;
 }
 
-/**
- * Имитация серверной части: каталог и бронирование мест на 15 минут.
- * Часы подставляются снаружи, поэтому поведение таймера проверяется тестами без ожидания.
- * Ответы повторяют контракт REST API: 409 — мест не хватает, 410 — бронь истекла.
- */
-export class MockApi {
+export class MockApi implements EventApi {
   private sessions = new Map<string, Session>();
+  private orders: OrderRecord[] = [];
   private seq = 0;
+  private events: EventItem[];
+  private now: () => number;
 
-  constructor(
-    private readonly events: EventItem[] = EVENTS,
-    private readonly now: () => number = () => Date.now(),
-  ) {}
+  constructor(events: EventItem[], now: () => number = () => Date.now()) {
+    this.events = events;
+    this.now = now;
+  }
 
-  /** GET /events */
   listEvents(): EventItem[] {
     this.sweep();
     return this.events.map((e) => ({
       ...e,
-      ticketTypes: e.ticketTypes.map((t) => ({ ...t, free: this.available(e.id, t.id, undefined) })),
+      ticketTypes: e.ticketTypes.map((t) => ({
+        ...t,
+        free: this.available(e.id, t.id, ''),
+      })),
     }));
   }
 
-  /**
-   * PUT /reservations/{sessionId}: создаёт бронь или заменяет её состав.
-   * Срок брони задаётся при создании и при изменении состава не продлевается.
-   */
   reserve(sessionId: string, items: ReserveItem[]): Reservation {
     this.sweep();
-    for (const it of items) {
-      const type = this.findType(it.eventId, it.ticketTypeId);
-      if (it.quantity < 1 || it.quantity > this.available(it.eventId, it.ticketTypeId, sessionId)) {
-        throw new ApiError(409, 'SEATS_UNAVAILABLE', `Недостаточно мест: «${type.name}»`);
-      }
-    }
-    const existing = this.sessions.get(sessionId);
     if (items.length === 0) {
       this.sessions.delete(sessionId);
-      return { id: sessionId, expiresAt: new Date(this.now()).toISOString(), serverTime: new Date(this.now()).toISOString() };
+      const nowMs = this.now();
+      return {
+        id: '',
+        expiresAt: new Date(nowMs).toISOString(),
+        serverTime: new Date(nowMs).toISOString(),
+      };
     }
-    const session: Session = existing ?? {
-      id: `r${++this.seq}`,
-      expiresAtMs: this.now() + RESERVATION_TTL_MS,
-      items: [],
-    };
-    session.items = items.map((i) => ({ ...i }));
+
+    for (const item of items) {
+      const avail = this.available(item.eventId, item.ticketTypeId, sessionId);
+      if (item.quantity > avail) {
+        throw new ApiError(409, 'SEATS_UNAVAILABLE', `Доступно мест: ${avail}`);
+      }
+    }
+
+    const nowMs = this.now();
+    const existing = this.sessions.get(sessionId);
+    const session: Session = existing
+      ? { ...existing, items: [...items] }
+      : {
+          id: `res-${++this.seq}`,
+          items: [...items],
+          expiresAtMs: nowMs + RESERVATION_TTL_MS,
+        };
+
     this.sessions.set(sessionId, session);
     return this.toReservation(session);
   }
 
-  /** GET /reservations/{sessionId}: 410, если бронь истекла или не существует. */
   getReservation(sessionId: string): Reservation {
     this.sweep();
-    const s = this.sessions.get(sessionId);
-    if (!s) throw new ApiError(410, 'RESERVATION_EXPIRED', 'Бронь истекла');
-    return this.toReservation(s);
+    const session = this.sessions.get(sessionId);
+    if (!session) {
+      throw new ApiError(410, 'RESERVATION_EXPIRED', 'Время брони истекло');
+    }
+    return this.toReservation(session);
   }
 
-  /** DELETE /reservations/{sessionId} */
   release(sessionId: string): void {
     this.sessions.delete(sessionId);
+  }
+
+  checkout(req: CheckoutRequest): OrderRecord {
+    this.sweep();
+    const session = this.sessions.get(req.sessionId);
+    if (!session || session.items.length === 0) {
+      throw new ApiError(410, 'RESERVATION_EXPIRED', 'Время брони истекло, оформите корзину заново');
+    }
+
+    const orderId = `ord-${++this.seq}`;
+    const createdAt = new Date(this.now()).toISOString();
+    const tickets: IssuedTicket[] = [];
+    let subtotalMinor = 0;
+
+    for (const item of session.items) {
+      const ev = this.events.find((e) => e.id === item.eventId);
+      const tt = this.findType(item.eventId, item.ticketTypeId);
+      if (!ev) {
+        throw new ApiError(404, 'EVENT_NOT_FOUND', 'Событие не найдено');
+      }
+      tt.free = Math.max(0, tt.free - item.quantity);
+      subtotalMinor += tt.priceMinor * item.quantity;
+
+      for (let i = 0; i < item.quantity; i++) {
+        const ticketId = `tkt-${++this.seq}`;
+        tickets.push({
+          id: ticketId,
+          orderId,
+          eventId: ev.id,
+          eventTitle: ev.title,
+          eventDate: ev.date,
+          venue: ev.venue,
+          ticketTypeId: tt.id,
+          ticketName: tt.name,
+          unitPriceMinor: tt.priceMinor,
+          qrPayload: `EVENTPASS|${orderId}|${ticketId}|${ev.id}`,
+          status: 'Valid',
+        });
+      }
+    }
+
+    const promo = req.promoCode ? applyPromo(req.promoCode, subtotalMinor) : null;
+    const discountMinor = promo && promo.ok ? promo.discountMinor : 0;
+    const totalMinor = Math.max(0, subtotalMinor - discountMinor);
+
+    const record: OrderRecord = {
+      id: orderId,
+      userId: req.userId,
+      createdAt,
+      subtotalMinor,
+      discountMinor,
+      totalMinor,
+      promoCode: promo && promo.ok ? promo.code : '',
+      emailSentTo: req.email,
+      tickets,
+    };
+
+    this.orders.unshift(record);
+    this.sessions.delete(req.sessionId);
+    return record;
+  }
+
+  listOrders(userId: string): OrderRecord[] {
+    return this.orders.filter((o) => o.userId === userId);
   }
 
   private toReservation(s: Session): Reservation {
@@ -93,28 +165,34 @@ export class MockApi {
   }
 
   private sweep(): void {
-    const t = this.now();
-    for (const [key, s] of this.sessions) {
-      if (s.expiresAtMs <= t) this.sessions.delete(key);
+    const nowMs = this.now();
+    for (const [key, session] of this.sessions.entries()) {
+      if (session.expiresAtMs <= nowMs) {
+        this.sessions.delete(key);
+      }
     }
   }
 
   private findType(eventId: string, ticketTypeId: string) {
-    const type = this.events.find((e) => e.id === eventId)?.ticketTypes.find((t) => t.id === ticketTypeId);
-    if (!type) throw new ApiError(404, 'NOT_FOUND', 'Событие или тип билета не найдены');
-    return type;
+    const ev = this.events.find((e) => e.id === eventId);
+    const tt = ev?.ticketTypes.find((t) => t.id === ticketTypeId);
+    if (!tt) {
+      throw new ApiError(404, 'TICKET_TYPE_NOT_FOUND', 'Тип билета не найден');
+    }
+    return tt;
   }
 
-  /** Свободные места с учётом броней всех сессий, кроме `exceptSession`. */
-  private available(eventId: string, ticketTypeId: string, exceptSession: string | undefined): number {
-    const base = this.findType(eventId, ticketTypeId).free;
+  private available(eventId: string, ticketTypeId: string, exceptSession: string): number {
+    const tt = this.findType(eventId, ticketTypeId);
     let held = 0;
-    for (const [key, s] of this.sessions) {
-      if (key === exceptSession) continue;
-      for (const it of s.items) {
-        if (it.eventId === eventId && it.ticketTypeId === ticketTypeId) held += it.quantity;
+    for (const [sid, session] of this.sessions.entries()) {
+      if (sid === exceptSession) continue;
+      for (const item of session.items) {
+        if (item.eventId === eventId && item.ticketTypeId === ticketTypeId) {
+          held += item.quantity;
+        }
       }
     }
-    return Math.max(0, base - held);
+    return Math.max(0, tt.free - held);
   }
 }

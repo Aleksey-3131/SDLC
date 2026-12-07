@@ -75,3 +75,39 @@ export function formatMoney(minor: number): string {
   const frac = String(abs % 100).padStart(2, '0');
   return `${sign}${whole}.${frac} BYN`;
 }
+
+export type TicketStatus = 'Valid' | 'Refunded';
+
+export interface UserSession {
+  userId: string;
+  email: string;
+  name: string;
+  token: string;
+  expiresAt: string;
+}
+
+export interface IssuedTicket {
+  id: string;
+  orderId: string;
+  eventId: string;
+  eventTitle: string;
+  eventDate: string;
+  venue: string;
+  ticketTypeId: string;
+  ticketName: string;
+  unitPriceMinor: number;
+  qrPayload: string;
+  status: TicketStatus;
+}
+
+export interface OrderRecord {
+  id: string;
+  userId: string;
+  createdAt: string;
+  subtotalMinor: number;
+  discountMinor: number;
+  totalMinor: number;
+  promoCode: string;
+  emailSentTo: string;
+  tickets: IssuedTicket[];
+}

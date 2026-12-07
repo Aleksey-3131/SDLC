@@ -1,93 +1,217 @@
-import { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { EVENTS } from '../data/events';
 import { ApiError, MockApi } from '../api/mockApi';
-import { Cart, addItem, emptyCart, removeItem, setQuantity, subtotalMinor } from '../domain/cart';
-import { emptyFilters, uniqueCities } from '../domain/catalog';
-import { applyPromo } from '../domain/promo';
-import { CartError, EventItem, Filters, Reservation, formatMoney } from '../domain/types';
-import { CartPanel } from './CartPanel';
-import { CatalogPage } from './CatalogPage';
+import { EventApi } from '../api/eventApi';
+import { Cart, CartError, CartItemInput, Filters, OrderRecord, UserSession } from '../domain/types';
+import { applyFilters, emptyFilters, PAGE_SIZE, paginate, uniqueCities, validateFilters } from '../domain/catalog';
+import { addItem, removeItem, setQuantity } from '../domain/cart';
+import { clockOffsetMs, isExpired, remainingMs } from '../domain/reservation';
+import { loginVisitor } from '../domain/auth';
 import { FilterPanel } from './FilterPanel';
+import { CatalogPage } from './CatalogPage';
+import { CartPanel } from './CartPanel';
+import { OrderHistoryPage } from './OrderHistoryPage';
 import { useCountdown } from './hooks';
 
-const SESSION_ID = 'local-session';
+interface Props {
+  api?: EventApi;
+  sessionId?: string;
+}
 
-export function App({ api = new MockApi() }: { api?: MockApi }) {
-  const [events, setEvents] = useState<EventItem[]>(() => api.listEvents());
+export function App({ api: externalApi, sessionId = 'visitor-1' }: Props) {
+  const api = useMemo(() => externalApi ?? new MockApi(EVENTS), [externalApi]);
+  const [tab, setTab] = useState<'catalog' | 'orders'>('catalog');
   const [filters, setFilters] = useState<Filters>(emptyFilters);
   const [page, setPage] = useState(1);
-  const [cart, setCart] = useState<Cart>(emptyCart);
-  const [reservation, setReservation] = useState<Reservation | null>(null);
-  const [promoCode, setPromoCode] = useState('');
-  const [promoMessage, setPromoMessage] = useState('');
-  const [error, setError] = useState('');
-  const remaining = useCountdown(reservation);
+  const [cart, setCart] = useState<Cart>({ lines: [] });
+  const [reservation, setReservation] = useState<{ expiresAt: string; serverTime: string } | null>(null);
+  const [offsetMs, setOffsetMs] = useState(0);
+  const [message, setMessage] = useState<string | null>(null);
+  const [version, setVersion] = useState(0);
 
+  const [user, setUser] = useState<UserSession | null>(null);
+  const [emailInput, setEmailInput] = useState('visitor@eventpass.by');
+  const [passInput, setPassInput] = useState('1234');
+  const [orders, setOrders] = useState<OrderRecord[]>([]);
+
+  const nowMs = useCountdown(Boolean(reservation));
+  const events = useMemo(() => api.listEvents(), [api, version]);
   const cities = useMemo(() => uniqueCities(events), [events]);
 
-  // Бронь истекла: очищаем корзину, места возвращаются в продажу (UC-10)
+  const filterError = validateFilters(filters);
+  const filtered = filterError ? [] : applyFilters(events, filters);
+  const paged = paginate(filtered, page, PAGE_SIZE);
+
   useEffect(() => {
-    if (reservation && remaining === 0) {
-      api.release(SESSION_ID);
-      setCart(emptyCart);
+    if (!reservation) return;
+    if (isExpired(reservation, nowMs, offsetMs)) {
+      api.release(sessionId);
+      setCart({ lines: [] });
       setReservation(null);
-      setPromoCode('');
-      setPromoMessage('');
-      setEvents(api.listEvents());
-      setError('Время брони истекло, места возвращены в продажу');
+      setMessage('Время брони истекло, корзина очищена');
+      setVersion((v) => v + 1);
     }
-  }, [remaining, reservation, api]);
+  }, [reservation, nowMs, offsetMs, api, sessionId]);
 
-  const sync = (next: Cart) => {
+  const syncReservation = (nextCart: Cart) => {
+    const res = api.reserve(
+      sessionId,
+      nextCart.lines.map((l) => ({
+        eventId: l.eventId,
+        ticketTypeId: l.ticketTypeId,
+        quantity: l.quantity,
+      })),
+    );
+    if (nextCart.lines.length === 0) {
+      setReservation(null);
+    } else {
+      setReservation(res);
+      setOffsetMs(clockOffsetMs(res, Date.now()));
+    }
+    setCart(nextCart);
+    setVersion((v) => v + 1);
+  };
+
+  const handleAdd = (item: CartItemInput) => {
+    setMessage(null);
     try {
-      const res = api.reserve(SESSION_ID, next.map((l) => ({ eventId: l.eventId, ticketTypeId: l.ticketTypeId, quantity: l.quantity })));
-      setCart(next);
-      setReservation(next.length === 0 ? null : res);
-      setEvents(api.listEvents());
-      setError('');
+      const next = addItem(cart, item, 1);
+      syncReservation(next);
     } catch (e) {
-      setError(e instanceof ApiError || e instanceof CartError ? e.message : 'Неизвестная ошибка');
+      if (e instanceof CartError || e instanceof ApiError) {
+        setMessage(e.message);
+      }
     }
   };
 
-  const onAdd = (event: EventItem, ticketTypeId: string) => {
-    const t = event.ticketTypes.find((x) => x.id === ticketTypeId);
-    if (!t) return;
+  const handleQuantity = (eventId: string, ticketTypeId: string, qty: number) => {
+    setMessage(null);
     try {
-      sync(addItem(cart, { eventId: event.id, ticketTypeId, eventTitle: event.title, ticketName: t.name, unitPriceMinor: t.priceMinor, free: t.free + (cart.find((l) => l.eventId === event.id && l.ticketTypeId === ticketTypeId)?.quantity ?? 0) }));
+      const next = setQuantity(cart, eventId, ticketTypeId, qty);
+      syncReservation(next);
     } catch (e) {
-      setError(e instanceof CartError ? e.message : 'Неизвестная ошибка');
+      if (e instanceof CartError || e instanceof ApiError) {
+        setMessage(e.message);
+      }
     }
   };
 
-  const promo = promoCode ? applyPromo(promoCode, subtotalMinor(cart)) : null;
-  const discount = promo && promo.ok ? promo.discountMinor : 0;
+  const handleRemove = (eventId: string, ticketTypeId: string) => {
+    setMessage(null);
+    const next = removeItem(cart, eventId, ticketTypeId);
+    syncReservation(next);
+  };
+
+  const handleLogin = (e: React.FormEvent) => {
+    e.preventDefault();
+    setMessage(null);
+    try {
+      const session = loginVisitor(emailInput, passInput);
+      setUser(session);
+      setOrders(api.listOrders(session.userId));
+    } catch (err) {
+      if (err instanceof Error) setMessage(err.message);
+    }
+  };
+
+  const handleCheckout = (promoCode: string) => {
+    setMessage(null);
+    if (!user) {
+      setMessage('Для оформления заказа выполните вход в систему');
+      return;
+    }
+    try {
+      const order = api.checkout({
+        sessionId,
+        userId: user.userId,
+        email: user.email,
+        promoCode,
+      });
+      setCart({ lines: [] });
+      setReservation(null);
+      setOrders(api.listOrders(user.userId));
+      setVersion((v) => v + 1);
+      setTab('orders');
+      setMessage(`Заказ ${order.id} оформлен! Билеты отправлены на ${order.emailSentTo}`);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 410) {
+        setCart({ lines: [] });
+        setReservation(null);
+      }
+      if (err instanceof Error) setMessage(err.message);
+    }
+  };
+
+  const rem = reservation ? remainingMs(reservation, nowMs, offsetMs) : 0;
 
   return (
     <main>
-      <h1>EventPass</h1>
-      {error && <p role="alert" className="error">{error}</p>}
-      <FilterPanel filters={filters} cities={cities} onChange={(f) => { setFilters(f); setPage(1); }} />
-      <CatalogPage events={events} filters={filters} page={page} onPage={setPage} onAdd={onAdd} />
-      <CartPanel
-        cart={cart}
-        remainingMs={remaining}
-        promoMessage={promoMessage}
-        discountMinor={discount}
-        onQuantity={(ev, t, q) => { try { sync(setQuantity(cart, ev, t, q)); } catch (e) { setError(e instanceof CartError ? e.message : 'Ошибка'); } }}
-        onRemove={(ev, t) => sync(removeItem(cart, ev, t))}
-        onPromo={(code) => {
-          const r = applyPromo(code, subtotalMinor(cart));
-          setPromoCode(r.ok ? r.code : '');
-          setPromoMessage(r.ok ? `Промокод применён: −${formatMoney(r.discountMinor)}` : PROMO_ERRORS[r.reason]);
-        }}
-      />
+      <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
+        <div>
+          <h1 style={{ margin: 0 }}>EventPass — Афиша событий</h1>
+          <nav style={{ marginTop: 8, display: 'flex', gap: 8 }}>
+            <button type="button" onClick={() => setTab('catalog')}>
+              Каталог
+            </button>
+            <button type="button" onClick={() => setTab('orders')}>
+              Мои билеты ({orders.length})
+            </button>
+          </nav>
+        </div>
+
+        <div>
+          {user ? (
+            <div>
+              <span>Посетитель: <strong>{user.email}</strong> </span>
+              <button type="button" onClick={() => setUser(null)}>
+                Выйти
+              </button>
+            </div>
+          ) : (
+            <form onSubmit={handleLogin} style={{ display: 'flex', gap: 6 }}>
+              <input
+                type="email"
+                aria-label="E-mail"
+                value={emailInput}
+                onChange={(e) => setEmailInput(e.target.value)}
+              />
+              <input
+                type="password"
+                aria-label="Пароль"
+                value={passInput}
+                onChange={(e) => setPassInput(e.target.value)}
+              />
+              <button type="submit">Войти</button>
+            </form>
+          )}
+        </div>
+      </header>
+
+      {message && <p role="alert">{message}</p>}
+
+      {tab === 'catalog' ? (
+        <>
+          <FilterPanel
+            filters={filters}
+            cities={cities}
+            error={filterError}
+            onChange={(next) => {
+              setFilters(next);
+              setPage(1);
+            }}
+          />
+          <CatalogPage page={paged} onPageChange={setPage} onAdd={handleAdd} />
+          <CartPanel
+            cart={cart}
+            remainingMs={rem}
+            onQuantity={handleQuantity}
+            onRemove={handleRemove}
+            onCheckout={handleCheckout}
+          />
+        </>
+      ) : (
+        <OrderHistoryPage orders={orders} />
+      )}
     </main>
   );
 }
-
-const PROMO_ERRORS = {
-  EMPTY_CODE: 'Введите промокод',
-  UNKNOWN_CODE: 'Промокод не найден',
-  MIN_SUBTOTAL: 'Сумма заказа меньше минимальной для этого промокода',
-  EMPTY_CART: 'Добавьте билеты в корзину',
-} as const;
