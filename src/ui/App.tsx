@@ -3,7 +3,7 @@ import { EVENTS } from '../data/events';
 import { ApiError, MockApi } from '../api/mockApi';
 import { EventApi } from '../api/eventApi';
 import { Cart, CartError, CartItemInput, Filters, OrderRecord, UserSession } from '../domain/types';
-import { applyFilters, emptyFilters, PAGE_SIZE, paginate, uniqueCities, validateFilters } from '../domain/catalog';
+import { emptyFilters, uniqueCities, validateFilters } from '../domain/catalog';
 import { addItem, removeItem, setQuantity } from '../domain/cart';
 import { clockOffsetMs, isExpired, remainingMs } from '../domain/reservation';
 import { loginVisitor } from '../domain/auth';
@@ -22,7 +22,6 @@ export function App({ api: externalApi, sessionId = 'visitor-1' }: Props) {
   const api = useMemo(() => externalApi ?? new MockApi(EVENTS), [externalApi]);
   const [tab, setTab] = useState<'catalog' | 'orders'>('catalog');
   const [filters, setFilters] = useState<Filters>(emptyFilters);
-  const [page, setPage] = useState(1);
   const [cart, setCart] = useState<Cart>({ lines: [] });
   const [reservation, setReservation] = useState<{ expiresAt: string; serverTime: string } | null>(null);
   const [offsetMs, setOffsetMs] = useState(0);
@@ -37,10 +36,7 @@ export function App({ api: externalApi, sessionId = 'visitor-1' }: Props) {
   const nowMs = useCountdown(Boolean(reservation));
   const events = useMemo(() => api.listEvents(), [api, version]);
   const cities = useMemo(() => uniqueCities(events), [events]);
-
   const filterError = validateFilters(filters);
-  const filtered = filterError ? [] : applyFilters(events, filters);
-  const paged = paginate(filtered, page, PAGE_SIZE);
 
   useEffect(() => {
     if (!reservation) return;
@@ -195,12 +191,14 @@ export function App({ api: externalApi, sessionId = 'visitor-1' }: Props) {
             filters={filters}
             cities={cities}
             error={filterError}
-            onChange={(next) => {
-              setFilters(next);
-              setPage(1);
-            }}
+            onChange={setFilters}
           />
-          <CatalogPage page={paged} onPageChange={setPage} onAdd={handleAdd} />
+          <CatalogPage
+            events={events}
+            filters={filters}
+            onFiltersChange={setFilters}
+            onAdd={handleAdd}
+          />
           <CartPanel
             cart={cart}
             remainingMs={rem}
