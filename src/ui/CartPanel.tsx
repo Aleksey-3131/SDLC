@@ -1,22 +1,30 @@
 import React, { useState } from 'react';
-import { Cart } from '../domain/types';
+import { Cart, CartLine } from '../domain/types';
 import { subtotalMinor } from '../domain/cart';
 import { applyPromo } from '../domain/promo';
 import { formatCountdown } from '../domain/reservation';
 
 interface Props {
-  cart: Cart;
+  cart?: Cart | CartLine[];
+  lines?: CartLine[];
+  items?: CartLine[];
   remainingMs: number;
-  onQuantity: (eventId: string, ticketTypeId: string, quantity: number) => void;
-  onRemove: (eventId: string, ticketTypeId: string) => void;
+  onQuantity?: (eventId: string, ticketTypeId: string, quantity: number) => void;
+  onRemove?: (eventId: string, ticketTypeId: string) => void;
   onCheckout?: (promoCode: string) => void;
 }
 
-export function CartPanel({ cart, remainingMs, onQuantity, onRemove, onCheckout }: Props) {
+export function CartPanel(props: Props) {
+  const { remainingMs, onQuantity, onRemove, onCheckout } = props;
   const [promoInput, setPromoInput] = useState('');
   const [appliedCode, setAppliedCode] = useState('');
 
-  if (cart.lines.length === 0) {
+  const rawLines: CartLine[] = Array.isArray(props.cart)
+    ? props.cart
+    : props.cart?.lines ?? props.lines ?? props.items ?? [];
+  const resolvedCart: Cart = { lines: rawLines };
+
+  if (resolvedCart.lines.length === 0) {
     return (
       <aside aria-label="Корзина">
         <h2>Корзина</h2>
@@ -25,7 +33,7 @@ export function CartPanel({ cart, remainingMs, onQuantity, onRemove, onCheckout 
     );
   }
 
-  const sub = subtotalMinor(cart);
+  const sub = Array.isArray(rawLines) ? subtotalMinor(rawLines as any) : subtotalMinor(resolvedCart);
   const promo = appliedCode ? applyPromo(appliedCode, sub) : null;
   const total = promo && promo.ok ? promo.totalMinor : sub;
 
@@ -34,7 +42,7 @@ export function CartPanel({ cart, remainingMs, onQuantity, onRemove, onCheckout 
       <h2>Корзина</h2>
       <p role="status">Бронь действует: {formatCountdown(remainingMs)}</p>
       <ul>
-        {cart.lines.map((line) => (
+        {resolvedCart.lines.map((line) => (
           <li key={`${line.eventId}:${line.ticketTypeId}`}>
             <span>
               {line.eventTitle} — {line.ticketName} ({(line.unitPriceMinor / 100).toFixed(2)} BYN)
@@ -45,9 +53,9 @@ export function CartPanel({ cart, remainingMs, onQuantity, onRemove, onCheckout 
               max={line.maxAvailable}
               aria-label={`Количество ${line.ticketName}`}
               value={line.quantity}
-              onChange={(e) => onQuantity(line.eventId, line.ticketTypeId, Number(e.target.value))}
+              onChange={(e) => onQuantity?.(line.eventId, line.ticketTypeId, Number(e.target.value))}
             />
-            <button type="button" onClick={() => onRemove(line.eventId, line.ticketTypeId)}>
+            <button type="button" onClick={() => onRemove?.(line.eventId, line.ticketTypeId)}>
               Удалить
             </button>
           </li>

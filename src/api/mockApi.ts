@@ -60,6 +60,9 @@ export class MockApi implements EventApi {
 
     for (const item of items) {
       const avail = this.available(item.eventId, item.ticketTypeId, sessionId);
+      if (!Number.isInteger(item.quantity) || item.quantity <= 0) {
+        throw new ApiError(409, "INVALID_QUANTITY", "Некорректное количество");
+      }
       if (item.quantity > avail) {
         throw new ApiError(409, 'SEATS_UNAVAILABLE', `Доступно мест: ${avail}`);
       }
