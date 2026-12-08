@@ -8,14 +8,26 @@ interface Props {
   cart?: Cart | CartLine[];
   lines?: CartLine[];
   items?: CartLine[];
-  remainingMs: number;
+  remainingMs: number | null;
+  discountMinor?: number;
+  promoMessage?: string;
   onQuantity?: (eventId: string, ticketTypeId: string, quantity: number) => void;
   onRemove?: (eventId: string, ticketTypeId: string) => void;
+  onPromo?: (code: string) => void;
   onCheckout?: (promoCode: string) => void;
 }
 
 export function CartPanel(props: Props) {
-  const { remainingMs, onQuantity, onRemove, onCheckout } = props;
+  const {
+    remainingMs,
+    discountMinor: externalDiscount,
+    promoMessage: externalPromoMessage,
+    onQuantity,
+    onRemove,
+    onPromo,
+    onCheckout,
+  } = props;
+
   const [promoInput, setPromoInput] = useState('');
   const [appliedCode, setAppliedCode] = useState('');
 
@@ -34,13 +46,27 @@ export function CartPanel(props: Props) {
   }
 
   const sub = Array.isArray(rawLines) ? subtotalMinor(rawLines as any) : subtotalMinor(resolvedCart);
-  const promo = appliedCode ? applyPromo(appliedCode, sub) : null;
-  const total = promo && promo.ok ? promo.totalMinor : sub;
+  const internalPromo = appliedCode ? applyPromo(appliedCode, sub) : null;
+
+  const discount =
+    typeof externalDiscount === 'number'
+      ? externalDiscount
+      : internalPromo && internalPromo.ok
+        ? internalPromo.discountMinor
+        : 0;
+
+  const total = Math.max(0, sub - discount);
+  const errorText = externalPromoMessage || (internalPromo && !internalPromo.ok ? internalPromo.reason : '');
+
+  const handleApplyPromo = () => {
+    setAppliedCode(promoInput);
+    onPromo?.(promoInput);
+  };
 
   return (
     <aside aria-label="Корзина">
       <h2>Корзина</h2>
-      <p role="status">Бронь действует: {formatCountdown(remainingMs)}</p>
+      {remainingMs !== null && <p role="status">Бронь действует: {formatCountdown(remainingMs)}</p>}
       <ul>
         {resolvedCart.lines.map((line) => (
           <li key={`${line.eventId}:${line.ticketTypeId}`}>
@@ -70,11 +96,11 @@ export function CartPanel(props: Props) {
           value={promoInput}
           onChange={(e) => setPromoInput(e.target.value)}
         />
-        <button type="button" onClick={() => setAppliedCode(promoInput)}>
+        <button type="button" onClick={handleApplyPromo}>
           Применить
         </button>
-        {promo && !promo.ok && <p role="alert">{promo.reason}</p>}
-        {promo && promo.ok && <p>Скидка: -{(promo.discountMinor / 100).toFixed(2)} BYN</p>}
+        {errorText && <p role="alert">{errorText}</p>}
+        {discount > 0 && <p>Скидка: −{(discount / 100).toFixed(2)} BYN</p>}
       </div>
 
       <p>
@@ -82,7 +108,7 @@ export function CartPanel(props: Props) {
       </p>
 
       {onCheckout && (
-        <button type="button" onClick={() => onCheckout(promo && promo.ok ? promo.code : '')}>
+        <button type="button" onClick={() => onCheckout(internalPromo && internalPromo.ok ? internalPromo.code : '')}>
           Оформить заказ
         </button>
       )}
